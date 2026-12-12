@@ -78,8 +78,15 @@ jobs:
           node - "$audit_file" "${audit_rc:-0}" <<'NODE'
           const fs = require('node:fs');
           const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-          console.log(JSON.stringify(report, null, 2));
-          if (report.error || !report.metadata || !report.vulnerabilities) process.exit(1);
+          if (report.error || !report.metadata || !report.vulnerabilities) {
+            console.error('npm audit did not return a valid vulnerability report', report.error);
+            process.exit(1);
+          }
+          console.log('AUDIT_COUNTS', JSON.stringify(report.metadata.vulnerabilities));
+          console.log('POSTCSS_FINDING', JSON.stringify(report.vulnerabilities.postcss || null));
+          console.log('AUDIT_PACKAGES', JSON.stringify(Object.entries(report.vulnerabilities).map(([name, item]) => ({
+            name, severity: item.severity, direct: item.isDirect, fixAvailable: item.fixAvailable
+          }))));
           if (report.vulnerabilities.postcss || Number(process.argv[3]) !== 0) process.exit(1);
           NODE
 
