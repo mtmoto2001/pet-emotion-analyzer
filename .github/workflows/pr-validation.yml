@@ -1,0 +1,107 @@
+name: PR validation (no deploy)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Dependencies, security, types, Expo and web
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CI: 'true'
+      EXPO_NO_TELEMETRY: '1'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Puppeteer 25 requires Node >=22.12; SDK 54 supports this Node line.
+      - name: Setup Node
+        id: node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Verify lockfile against npm
+        id: lock
+        run: |
+          set -euo pipefail
+          trap 'git restore -- package-lock.json' EXIT
+          npm install --package-lock-only --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          git diff --exit-code -- package-lock.json
+
+      - name: Install committed dependencies
+        id: install
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: Verify installed dependency tree
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          npm ls expo @expo/metro-config postcss nanoid source-map-js
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { createRequire } = require('node:module');
+          const metroRequire = createRequire(require.resolve('@expo/metro-config/package.json'));
+          const metroPostcss = metroRequire('postcss/package.json').version;
+          const expo = require('expo/package.json').version;
+          const rn = require('react-native/package.json').version;
+          const expected = require('./package.json').overrides?.['@expo/metro-config']?.postcss;
+          console.log({ expo, rn, metroPostcss, expected });
+          assert.ok(expo.startsWith('54.'), 'Expo SDK must remain on 54 for this fix');
+          assert.equal(rn, '0.81.5');
+          assert.equal(metroPostcss, expected);
+          assert.ok(expected, 'PostCSS override is required');
+          NODE
+
+      - name: npm audit (moderate and above; any PostCSS finding)
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          audit_file="$RUNNER_TEMP/npm-audit.json"
+          npm audit --json --audit-level=moderate > "$audit_file" || audit_rc=$?
+          node - "$audit_file" "${audit_rc:-0}" <<'NODE'
+          const fs = require('node:fs');
+          const report = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          if (report.error || !report.metadata || !report.vulnerabilities) {
+            console.error('npm audit did not return a valid vulnerability report', report.error);
+            process.exit(1);
+          }
+          console.log('AUDIT_COUNTS', JSON.stringify(report.metadata.vulnerabilities));
+          console.log('POSTCSS_FINDING', JSON.stringify(report.vulnerabilities.postcss || null));
+          console.log('AUDIT_PACKAGES', JSON.stringify(Object.entries(report.vulnerabilities).map(([name, item]) => ({
+            name, severity: item.severity, direct: item.isDirect, fixAvailable: item.fixAvailable
+          }))));
+          if (report.vulnerabilities.postcss || Number(process.argv[3]) !== 0) process.exit(1);
+          NODE
+
+      - name: TypeScript type check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run ts:check -- --noEmit
+
+      - name: Expo Doctor
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx --yes expo-doctor
+
+      - name: Expo package compatibility
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx --no-install expo install --check
+
+      - name: Web export (local build only)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx --no-install expo export --platform web --output-dir dist-ci
